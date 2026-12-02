@@ -1,11 +1,13 @@
 """Estimate the donor designation for umbrellas eligible for repair intake."""
 
 import numpy as np
+from scipy.special import expit
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
+from src.domain.measurement import recommendation
 from src.domain.numeric import number
 
 
@@ -20,12 +22,32 @@ def design(rows):
     ])
 
 
-def estimate(history, candidates):
+def fitted(history):
+    """Fit the shared donor model once and return JSON-safe parameters."""
     features = design(history)
     scale = StandardScaler().fit(features)
     labels = [r["was_donor"] for r in history]
     model = LogisticRegression(C=3.0, max_iter=500).fit(scale.transform(features), labels)
-    return model.predict_proba(scale.transform(design(candidates)))[:, 1]
+    return {
+        "mean": [float(value) for value in scale.mean_],
+        "scale": [float(value) for value in scale.scale_],
+        "coef": [float(value) for value in model.coef_[0]],
+        "intercept": float(model.intercept_[0]),
+    }
+
+
+def score(model, rows):
+    """Apply one previously fitted model to any number of reading sets."""
+    features = design(rows)
+    mean = np.asarray(model["mean"], dtype=float)
+    scale = np.asarray(model["scale"], dtype=float)
+    coefficients = np.asarray(model["coef"], dtype=float)
+    z = ((features - mean) / scale) @ coefficients + float(model["intercept"])
+    return expit(z)
+
+
+def estimate(history, candidates):
+    return score(fitted(history), candidates)
 
 
 def evaluate(rows, params):
@@ -39,28 +61,25 @@ def evaluate(rows, params):
         raise ValueError("Pending umbrellas must use zero for was_donor.")
     train, test = train_test_split(history, test_size=.25, random_state=SEED, stratify=labels)
     actual = [r["was_donor"] for r in test]
-    holdout = estimate(train, test)
+    holdout = score(fitted(train), test)
+    fit = fitted(history)
     candidates = pending or test
-    estimates = estimate(history, pending) if pending else holdout
+    estimates = score(fit, pending) if pending else holdout
     records = []
     for row, probability in zip(candidates, estimates):
-        near = abs(probability - params.donor_threshold) < 0.12
-        if near:
-            recommendation = "measure-fitting-again"
-        elif probability >= params.donor_threshold and row["salvage_parts"] > 0:
-            recommendation = "parts-donor"
-        else:
-            recommendation = "keep-for-repair"
+        disposition = recommendation(probability, params.donor_threshold, row["salvage_parts"])
         records.append({
             "id": row["id"], "frame_family": row["frame_family"],
-            "donor_probability": number(probability), "recommendation": recommendation,
+            "donor_probability": number(probability), "recommendation": disposition,
             "matched_requests": row["matched_requests"], "salvage_parts": row["salvage_parts"],
-            "review": bool(near),
+            "review": disposition == "measure-fitting-again",
         })
     return {
         "metrics": {"holdout_donor_auc": number(roc_auc_score(actual, holdout)),
                     "holdout_donor_brier": number(brier_score_loss(actual, holdout))},
         "diagnostics": {"holdout_umbrellas": len(test), "threshold": params.donor_threshold,
                         "release_source": "pending" if pending else "held-out-replay"},
+        # One fitted model is shared by every measurement sheet in this batch.
+        "model": fit,
         "records": records,
     }

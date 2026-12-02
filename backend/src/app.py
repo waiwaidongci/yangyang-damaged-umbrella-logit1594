@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, datasets, measurements, reviews, runs
 from src.security import require
 
 
@@ -39,7 +39,8 @@ app = FastAPI(title=contract.TITLE, description=contract.WORKFLOW, version="1.0.
 configure_errors(app)
 app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
-for router in (auth.router, datasets.router, runs.router, reviews.router):
+for router in (auth.router, datasets.router, runs.router, reviews.router,
+               measurements.sheets_router, measurements.workbench_router):
     app.include_router(router, prefix="/api")
 
 
@@ -60,6 +61,24 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": decision.RULE, "handoff_route": "/api/runs/{run_id}/release/donor-bench-dispatch",
+        "measurement": {
+            "intake_sheet": "intake",
+            "supplement_route": "/api/runs/{run_id}/supplements",
+            "recheck_route": "/api/runs/{run_id}/rechecks",
+            "claim_route": "/api/runs/{run_id}/claims",
+            "claim_readback_route": "/api/runs/{run_id}/claims/{claim_id}",
+            "umbrella_route": "/api/runs/{run_id}/umbrellas",
+            "rule": {
+                "one_fit": "Every sheet reading is scored by the run's single fitted model.",
+                "handoff": "Sheets that all agree on keep-for-repair or parts-donor keep the normal handoff.",
+                "recheck": "Disagreeing sheets await a workbench re-measure over the readings booked then.",
+                "late_supplement": "A later disagreeing supplement re-queues an unclaimed umbrella for re-measure "
+                                   "and flags a claimed umbrella for follow-up on its original claim order.",
+                "claim_point_in_time": "A claim judges from the readings already booked when it is submitted.",
+                "retry": "Repeating the same supplement does not book a reading twice.",
+            },
+            "near_threshold": 0.12,
+        },
     }
 
 

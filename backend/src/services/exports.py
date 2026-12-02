@@ -2,11 +2,11 @@ import csv
 import io
 
 from src.database import pool
-from src.domain import handoff
+from src.domain import handoff, measurement
 from src.domain.contract import RESOURCE
 from src.enums import Verdict
 from src.errors import Problem
-from src.models import reviews, runs
+from src.models import measurements as sheets, reviews, runs, workbench
 
 
 def publication(run_id):
@@ -45,7 +45,9 @@ def render_csv(release):
 
 def allocation(run_id, capacity):
     released = publication(run_id)
-    plan = handoff.plan(released["artifact"]["records"], capacity)
+    with pool.connection() as conn:
+        records, claimed_ids = reconciled_records(conn, run_id, released["artifact"]["records"])
+    plan = handoff.plan(records, capacity, claimed_ids)
     return {
         **plan,
         "capacity": capacity,
@@ -53,3 +55,39 @@ def allocation(run_id, capacity):
         "dataset_sha256": released["dataset_sha256"],
         "action": released["handoff"]["action"],
     }
+
+
+def reconciled_records(conn, run_id, records):
+    """Overlay the multi-sheet state onto the released intake records."""
+    if sheets.sheet_by_name(conn, run_id, "intake") is None:
+        return records, []
+    grouped = sheets.readings_by_umbrella(conn, run_id)
+    states = {row["umbrella_id"]: row for row in workbench.states(conn, run_id)}
+    claimed = [umbrella_id for umbrella_id, state in states.items()
+               if state["status"] == measurement.CLAIMED]
+    merged = []
+    for record in records:
+        state = states.get(record["id"])
+        if state is None:
+            merged.append(record)
+            continue
+        if state["status"] == measurement.CLAIMED:
+            continue
+        readings = grouped.get(record["id"], [])
+        sheet_scores = [{"sheet": row["sheet"], "donor_probability": row["donor_probability"],
+                         "recommendation": row["recommendation"]}
+                        for row in readings]
+        if state["status"] == measurement.AWAITING_REMEASURE:
+            merged.append({
+                **record, "recommendation": measurement.MEASURE_AGAIN,
+                "review": True, "awaiting_remeasure": True, "sheet_scores": sheet_scores,
+            })
+            continue
+        probabilities = [row["donor_probability"] for row in readings
+                         if row["recommendation"] == state["resolution"]]
+        merged.append({
+            **record, "recommendation": state["resolution"],
+            "donor_probability": max(probabilities) if probabilities else record["donor_probability"],
+            "review": False, "awaiting_remeasure": False, "sheet_scores": sheet_scores,
+        })
+    return merged, claimed

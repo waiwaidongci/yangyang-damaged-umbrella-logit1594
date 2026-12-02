@@ -18,9 +18,9 @@ curl --fail http://127.0.0.1:18305/api/workflow
 
 | 用户 | 角色权限 |
 |---|---|
-| analyst | 导入观测、提交计算、浏览并下载已发布产物 |
-| reviewer | 审核门槛、记录最终结论、读取审计、下载已发布产物 |
-| reader | 查看观测、运行摘要和已发布产物 |
+| analyst | 导入观测、补传读数、复量、领单、提交计算、浏览并下载已发布产物 |
+| reviewer | 审核门槛、记录最终结论、补传读数、复量、领单、读取审计、下载已发布产物 |
+| reader | 查看观测、运行摘要、量尺表状态和已发布产物 |
 
 ## 按班次交接
 
@@ -53,7 +53,28 @@ curl --fail http://127.0.0.1:18305/api/auth/login \
 
 Logistic 模型同时拟合剩余断骨与低扣件匹配程度的交互项。固定随机种子分层留出四分之一的历史行，评估拆件 AUROC 和概率 Brier 分数。只要存在待办行，交付评分由完整历史重新拟合。规格兼容请求和可拆件数只进入派单，避免把近期需求当作雨具本身的可修复性。
 
-审批后 `capacity` 表示拆件台可处理的伞数。工作人员先处理可应付较多兼容请求的拆件候选，接着按模型概率和编号排序。输出同时列出各规格下发数量、潜在可拆部件、递延编号及需重新量取的近阈值雨具。容量为零时派单为空，保留待量取和递延编号。
+审批后 `capacity` 表示拆件台可处理的伞数。工作人员先处理可应付较多兼容请求的拆件候选，接着按模型概率和编号排序。输出同时列出各规格下发数量、潜在可拆部件、递延编号及需重新量取的近阈值雨具。容量为零时派单为空，保留待量取和递延编号。多张量尺表的状态会叠加到派单：有分歧、尚等工位复量的伞进入 `refit_measurement_ids` 与 `awaiting_remeasure_ids`，已领走的伞进入 `claimed_ids` 且不占拆件台。
+
+## 两张量尺表与领单
+
+同一批待办伞常有两张量尺表，同一把伞的读数未必一致。入库读数固定记为 `intake` 表；第二批及以后的读数通过 `POST /api/runs/{id}/supplements` 以 `sheet` 名称补传。所有表的读数都用该作业唯一一次拟合所保存的模型打分（`report.model`），因此每个读数都有各自的拆件概率。
+
+- 各套读数都判 `keep-for-repair` 或都判 `parts-donor`：按该去处照常交接。
+- 读数互相分歧，或有读数落在阈值 ±0.12 的近阈值带（`measure-fitting-again`）：该伞进入 `awaiting-remeasure`，等工位复量。
+- `POST /api/runs/{id}/rechecks` 记录复量。复量只裁定提交时已入账的读数（响应 `seen` 与各读数评分）；复量后的新补传若与裁定不一致，未领走的伞重新进入 `awaiting-remeasure`。
+- `POST /api/runs/{id}/claims` 生成领单。领单只接受 `resolved` 的伞，并在提交时按当时已入账的读数判去处；若补传与领单同时提交，以行锁先后决定，领单不会看到尚未提交的补传。
+- 已领走的伞不因后续补传改判，原领单保持原处；新分歧记录在原领单条目的 `follow_ups` 并标为 `traced`。
+- 补传支持 `Idempotency-Key`；相同键的相同内容只入账一次，同一张表的同一把伞不会重复计入读数。
+
+回读接口：`GET /api/runs/{id}/sheets`、`GET /api/runs/{id}/umbrellas[/{umbrella_id}]`、`GET /api/runs/{id}/rechecks`、`GET /api/runs/{id}/claims[/{claim_id}]`。领单回读的每个条目在 `scores` 中列出各套读数（`sheet`、`donor_probability`、`recommendation`、`settled`）。分析员与审核员可补传、复量和领单，reader 只读。
+
+```bash
+curl --fail http://127.0.0.1:18305/api/runs/<run_id>/supplements \
+  -H "Authorization: Bearer <analyst_token>" \
+  -H 'Idempotency-Key: sheet-b-01' \
+  -H 'Content-Type: application/json' \
+  -d '{"sheet":"B","readings":[{"id":"umbrella-155","broken_ribs":5,"matching_spares":1,"latch_fit_pct":40.0,"hinge_slack_mm":3.2}]}'
+```
 
 ## 观测与算法
 
@@ -75,7 +96,7 @@ Logistic 模型同时拟合剩余断骨与低扣件匹配程度的交互项。�
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
+- `backend/src/domain/` 定义观测、算法、复核门槛、量尺表读数裁定和样本。
 - `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。

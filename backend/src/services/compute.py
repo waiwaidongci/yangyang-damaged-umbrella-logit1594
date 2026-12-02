@@ -5,6 +5,7 @@ from src.database import pool
 from src.domain import algorithm, decision
 from src.domain.contract import Parameters
 from src.models import audit, datasets, runs
+from src.services import measurements
 
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ def process_one():
             "diagnostics": result["diagnostics"],
             "handoff": decision.handoff(result),
             "artifact": {"columns": list(records[0]), "records": records},
+            "model": result["model"],
         }
         json.dumps(report, allow_nan=False)
     except ValueError as error:
@@ -42,6 +44,8 @@ def process_one():
         report = None
     with pool.connection() as conn:
         saved = runs.finish(conn, job["id"], job["claim_token"], report, failure)
+        if saved and not failure:
+            measurements.install_baseline(conn, job["id"], dataset, report)
         if saved:
             audit.record(conn, job["created_by"], "run.failed" if failure else "run.succeeded", job["id"], {"attempt": job["attempts"]})
     return True
